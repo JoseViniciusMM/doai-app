@@ -1,0 +1,175 @@
+include:
+  - component: $CI_SERVER_FQDN/fslab-group/modelo-ci-cd/docker@1
+  - component: $CI_SERVER_FQDN/fslab-group/modelo-ci-cd/ssh-deploy@1
+
+stages:
+  - validate
+  - build
+  - deploy
+
+default:
+  image: node:24-alpine
+
+variables:
+  IMAGEM_DOCKER_FRONTEND: $_IMAGEM_DOCKER_FRONTEND
+  DOCKER_AUTH_CONFIG: $_DOCKER_AUTH_CONFIG
+  SSH_PRIVATE_KEY: $_SSH_PRIVATE_KEY
+  SSH_CONNECTION_URL: $_SSH_CONNECTION_URL
+
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == "main"'
+    - if: '$CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS'
+      when: never
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH'
+    - when: never
+
+validate:
+  stage: validate
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_PIPELINE_SOURCE == "push"'
+  variables:
+    CYPRESS_INSTALL_BINARY: "0"
+    NEXT_TELEMETRY_DISABLED: "1"
+    NEXT_PUBLIC_API_URL: "https://doai.app.fslab.dev"
+    NEXT_PUBLIC_IMAGES_URL: "https://doai-imagens.web.fslab.dev"
+  script:
+    - npm ci
+    - npm test
+    - npm run lint
+    - npx next typegen && npx tsc --noEmit
+    - |
+      if [ "$CI_PIPELINE_SOURCE" != "push" ] || [ "$CI_COMMIT_BRANCH" != "main" ]; then
+        npm run build
+      fi
+
+cypress-e2e:
+  stage: validate
+  image: cypress/browsers:24.21.0
+  parallel:
+    matrix:
+      - GRUPO_E2E: [auth, publico, doacoes, perfil, admin, erros]
+  services:
+    - name: postgres:18-alpine
+      alias: postgres-test
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && ($CI_MERGE_REQUEST_TARGET_BRANCH_NAME == "dev" || $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == "main")'
+      changes:
+        - app/**/*
+        - components/**/*
+        - hooks/**/*
+        - lib/**/*
+        - public/**/*
+        - types/**/*
+        - cypress/**/*
+        - tests/e2e-erros-server.mjs
+        - cypress.config.ts
+        - .gitlab-ci.yml
+        - package.json
+        - package-lock.json
+        - next.config.*
+        - tsconfig.json
+  variables:
+    POSTGRES_USER: doai
+    POSTGRES_PASSWORD: doai_e2e_local
+    POSTGRES_DB: doai_test
+    DATABASE_URL: "postgresql://doai:doai_e2e_local@postgres-test:5432/doai_test?schema=public"
+    ALLOW_CYPRESS_SEED: "true"
+    APP_PORT: "7341"
+    NODE_ENV: "development"
+    BETTER_AUTH_SECRET: "segredo-sintetico-e2e-doai-ci-sem-uso-em-producao"
+    BETTER_AUTH_URL: "http://localhost:7341"
+    FRONTEND_URL: "http://localhost:5173"
+    NEXT_PUBLIC_API_URL: "http://localhost:7341"
+    NEXT_PUBLIC_IMAGES_URL: "http://localhost:7341"
+    API_INTERNAL_URL: "http://localhost:7341"
+    RATE_LIMIT_ATIVO: "false"
+    DISABLED_EMAIL: "true"
+    STORAGE_PROVIDER: "local"
+    LOG_ENABLED: "false"
+    CYPRESS_ADMIN_EMAIL: "admin@example.test"
+    CYPRESS_ADMIN_SENHA: "AdminCypress@2026"
+    CYPRESS_ADMIN_PASSWORD: "AdminCypress@2026"
+    CYPRESS_USER_PASSWORD: "UsuarioCypress@2026"
+    NEXT_TELEMETRY_DISABLED: "1"
+  script:
+    - bash cypress/ci/run-e2e.sh
+  artifacts:
+    when: always
+    expire_in: 1 week
+    paths:
+      - cypress/screenshots/
+      - cypress/videos/
+      - cypress/ci-logs/
+
+build-docker-frontend:
+  extends: .template-docker-build
+  stage: build
+  needs:
+    - validate
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == "main"'
+  variables:
+    BUILD_TAG: $IMAGEM_DOCKER_FRONTEND
+
+deploy:
+  extends: .template-ssh-deploy
+  stage: deploy
+  needs:
+    - build-docker-frontend
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == "main"'
+  before_script:
+    - |
+      : "${_SSH_DEPLOY_DIR:?Configure _SSH_DEPLOY_DIR}"
+      escaped_dir=$(printf '%s' "$_SSH_DEPLOY_DIR" | sed "s/'/'\"'\"'/g")
+      # O systemd-resolved da VM pode comutar do DNS interno (10.0.10.1) para 1.1.1.1,
+      # fazendo o registry resolver para o IP público (hairpin NAT com connection reset).
+      # Antes de cada tentativa, verificamos a resolução interna e reiniciamos o resolved se preciso.
+      deploy_body=$(cat <<'EOF'
+      img=$(docker compose config frontend 2>/dev/null | awk '/^services:/{s=1;next} s && /^  frontend:/{a=1;next} a && /^  [^ ]/{exit} a && /^    image:/{print $2; exit}' | tr -d "\"'")
+      case "$img" in
+        */*)
+          reg=${img%%/*}
+          reg=${reg%%:*}
+          ;;
+        *)
+          reg=""
+          ;;
+      esac
+      case "$reg" in
+        *.*) ;;
+        *) reg="registry.fslab.dev" ;;
+      esac
+      baixou=0
+      for tentativa in 1 2 3 4 5; do
+        ip=$(getent ahostsv4 "$reg" 2>/dev/null | awk 'NR==1 {print $1}' || true)
+        case "$ip" in
+          10.*|172.1[6-9].*|172.2[0-9].*|172.3[0-1].*|192.168.*)
+            echo "DNS interno ok: $reg -> $ip"
+            ;;
+          *)
+            echo "DNS de $reg resolveu para '${ip:-vazio}' (nao interno); reiniciando systemd-resolved"
+            sudo -n systemctl restart systemd-resolved || echo "aviso: falha ao reiniciar systemd-resolved"
+            sleep 2
+            ip=$(getent ahostsv4 "$reg" 2>/dev/null | awk 'NR==1 {print $1}' || true)
+            echo "DNS apos reinicio: $reg -> ${ip:-vazio}"
+            ;;
+        esac
+        if docker compose pull frontend; then
+          baixou=1
+          break
+        fi
+        echo "pull falhou (tentativa $tentativa), repetindo"
+        if [ "$tentativa" -lt 5 ]; then
+          sudo -n systemctl restart systemd-resolved || echo "aviso: falha ao reiniciar systemd-resolved"
+          sleep 10
+        fi
+      done
+      [ "$baixou" = 1 ]
+      docker compose up -d --no-build --wait --wait-timeout 120
+      EOF
+      )
+      SSH_COMMAND=$(printf "set -e\ncd -- '%s'\n%s\n" "$escaped_dir" "$deploy_body")

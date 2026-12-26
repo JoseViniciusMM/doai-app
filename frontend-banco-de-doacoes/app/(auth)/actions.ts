@@ -1,0 +1,250 @@
+"use server";
+
+import { cookies } from "next/headers";
+import { redirect } from "next/navigation";
+import { ErroApi, fetchApi } from "@/lib/api";
+import type { Usuario } from "@/types/usuario";
+import { COOKIE_TOKEN } from "@/lib/auth-cookie";
+import { exigirVisitante } from "@/lib/auth-guest";
+import { autenticarComEmail, encerrarSessaoNativa } from "@/lib/auth-native-client";
+import { destinoInterno, lerLogin, opcoesCookieSessao, validarCadastro, validarCadastroComplementar } from "@/lib/auth-validation";
+import { getToken, validarSessaoNativa } from "@/lib/auth-server";
+import { statusDoErro } from "@/lib/erros";
+
+export type ResultadoAuth = { erro: string };
+export type ResultadoLogin = ResultadoAuth | { erro: null; destino: string };
+
+function mensagemErro(erro: unknown, fallback: string): ResultadoAuth {
+  if (
+    erro instanceof ErroApi &&
+    [400, 401, 403, 409, 429].includes(erro.status)
+  ) {
+    return { erro: erro.message };
+  }
+  return { erro: fallback };
+}
+
+function mensagemErroLoginNativo(
+  status: number | undefined,
+  codigo?: string,
+  mensagem?: string,
+): ResultadoAuth {
+  if (status === 400 || status === 401)
+    return { erro: "E-mail ou senha inválidos." };
+  if (status === 403) {
+    if (
+      codigo === "ACCOUNT_SUSPENDED" &&
+      typeof mensagem === "string" &&
+      mensagem.trim()
+    ) {
+      return { erro: mensagem };
+    }
+    return {
+      erro: "Não foi possível entrar nesta conta. Verifique os dados e tente novamente.",
+    };
+  }
+  if (status === 429) {
+    return {
+      erro: "Muitas tentativas. Aguarde alguns minutos antes de tentar novamente.",
+    };
+  }
+  return { erro: "Não foi possível realizar o login. Tente novamente." };
+}
+
+function temSessaoNativa(
+  valor: unknown,
+): valor is { token: string; user: Record<string, unknown> } {
+  if (!valor || typeof valor !== "object" || Array.isArray(valor)) return false;
+  const sessao = valor as { token?: unknown; user?: unknown };
+  return (
+    typeof sessao.token === "string" &&
+    sessao.token.length > 0 &&
+    typeof sessao.user === "object" &&
+    sessao.user !== null &&
+    !Array.isArray(sessao.user)
+  );
+}
+
+export async function cadastrar(entrada: unknown): Promise<ResultadoAuth> {
+  await exigirVisitante();
+  const resultado = validarCadastro(entrada);
+
+  if (resultado.erro !== undefined) {
+    return { erro: resultado.erro };
+  }
+
+  let usuario: Usuario;
+
+  try {
+    usuario = await fetchApi<Usuario>("usuario", {
+      metodo: "POST",
+      body: resultado.dados,
+      signal: AbortSignal.timeout(10_000),
+    });
+  } catch (erro) {
+    return mensagemErro(
+      erro,
+      "Não foi possível criar a conta. Tente novamente.",
+    );
+  }
+
+  if (!usuario || !usuario._id) {
+    return {
+      erro: "A API não confirmou a criação da conta. Tente novamente.",
+    };
+  }
+  redirect("/login?cadastro=sucesso");
+}
+
+export async function completarCadastro(entrada: unknown,): Promise<ResultadoAuth> {
+  const resultado = validarCadastroComplementar(entrada);
+
+  if (resultado.erro !== undefined) return { erro: resultado.erro };
+
+  let usuario: Usuario;
+
+  try {
+    // Recupera a sessão real, sem utilizar o login automático de desenvolvimento
+    const token = await getToken({ permitirLoginDev: false });
+
+    if (!token || !(await validarSessaoNativa(token))) {
+      return { erro: "Sua sessão expirou. Faça login novamente." };
+    }
+
+    // Atualiza exclusivamente o cadastro do usuário autenticado
+    usuario = await fetchApi<Usuario>("perfil/completar-cadastro", {
+      metodo: "PATCH",
+      token,
+      body: resultado.dados,
+      signal: AbortSignal.timeout(10_000)
+    }
+    );
+  } catch (erro) {
+    if (erro instanceof ErroApi && [401, 498].includes(erro.status)) {
+      return { erro: "Sua sessão expirou. Faça login novamente." };
+    }
+
+    return mensagemErro(erro, "Não foi possível concluir o cadastro. Tente novamente.");
+  }
+
+  // Confirma que o backend concluiu efetivamente o cadastro
+  if (!usuario?._id || usuario.cadastro_completo !== true) {
+    return { erro: "A API não confirmou a conclusão do cadastro." };
+  }
+
+  redirect("/");
+}
+
+// Com semRedirecionar, o sucesso devolve o destino para o cliente navegar
+// depois da comemoração da turminha; sem ele, redireciona no servidor.
+export async function entrar(
+  entrada: unknown,
+  destino: unknown,
+  opcoes?: unknown,
+): Promise<ResultadoLogin> {
+  const semRedirecionar = typeof opcoes === "object" && opcoes !== null && (opcoes as { semRedirecionar?: unknown }).semRedirecionar === true;
+  await exigirVisitante();
+
+  const { email, senha, lembrar } = lerLogin(entrada);
+
+  let resposta: Awaited<ReturnType<typeof autenticarComEmail>>;
+
+  try {
+    resposta = await autenticarComEmail(email, senha, lembrar);
+  } catch (erro) {
+    return mensagemErro(
+      erro,
+      "Não foi possível realizar o login. Tente novamente.",
+    );
+  }
+
+  if (resposta.error) {
+    return mensagemErroLoginNativo(
+      resposta.error.status,
+      resposta.error.code,
+      resposta.error.message,
+    );
+  }
+
+  if (!temSessaoNativa(resposta.data)) {
+    return {
+      erro: "A API não retornou uma sessão válida. Tente novamente.",
+    };
+  }
+
+  const { token } = resposta.data;
+
+  let usuario: Usuario;
+
+  try {
+    // Consulta o estado cadastral atualizado no backend
+    usuario = await fetchApi<Usuario>("perfil", {
+      token,
+      signal: AbortSignal.timeout(10_000)
+    });
+
+    if (!usuario?._id || usuario.situacao !== "ATIVO") {
+      throw new Error("A API não confirmou um perfil ativo.");
+    }
+  } catch (erro) {
+    // Tenta revogar a sessão criada caso o perfil não seja validado
+    try {
+      await encerrarSessaoNativa(token);
+    } catch {
+      // Preserva o erro original
+    }
+
+    return mensagemErro(erro, "Não foi possível verificar os dados da sua conta.");
+  }
+
+  // Persiste a sessão somente após validar o perfil
+  (await cookies()).set(
+    COOKIE_TOKEN,
+    token,
+    opcoesCookieSessao(
+      lembrar,
+      process.env.NODE_ENV === "production"
+    )
+  );
+
+  // Usuários com cadastro incompleto vão terminar o cadastro
+  const alvo = usuario.cadastro_completo !== true ? "/cadastro?origem=google" : destinoInterno(destino);
+  if (semRedirecionar) return { erro: null, destino: alvo };
+  redirect(alvo);
+}
+
+export async function sair(): Promise<ResultadoAuth> {
+  const cookieStore = await cookies();
+
+  try {
+    // Recupera a sessão tradicional ou OAuth e não utiliza o login automático de desenvolvimento
+    const token = await getToken({ permitirLoginDev: false });
+
+    if (token) {
+      // Revoga a sessão no Better Auth
+      const resposta = await encerrarSessaoNativa(token);
+
+      if (resposta.error && ![401, 498].includes(resposta.error.status)) {
+        return { erro: "Não foi possível encerrar a sessão. Tente novamente." };
+      }
+    }
+  } catch (erro) {
+    const status = statusDoErro(erro);
+
+    if (status !== 401 && status !== 498) {
+      return { erro: "Não foi possível encerrar a sessão. Tente novamente." };
+    }
+  }
+
+  // Remove o cookie utilizado pelo login tradicional
+  cookieStore.delete(COOKIE_TOKEN);
+
+  // Remove os cookies nativos do Better Auth.
+  for (const { name } of cookieStore.getAll()) {
+    if (name.startsWith("better-auth.") || name.startsWith("__Secure-better-auth.")) {
+      cookieStore.delete(name);
+    }
+  }
+
+  redirect("/login");
+}

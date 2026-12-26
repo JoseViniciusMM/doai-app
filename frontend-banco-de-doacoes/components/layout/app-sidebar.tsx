@@ -1,0 +1,117 @@
+"use client"
+
+import Link from "next/link"
+import { usePathname } from "next/navigation"
+import type { ReactNode } from "react"
+import type { CategoriaFeed } from "@/types/feed"
+import { Compass, MapPin, Plus, UserRound } from "lucide-react"
+import { Sidebar, SidebarContent, SidebarGroup, SidebarGroupContent, SidebarGroupLabel, SidebarHeader, useSidebar } from "@/components/ui/sidebar"
+import { cn } from "@/lib/utils"
+import { IconeCategoria } from "@/lib/categoria-icones"
+
+const nav = [
+  { href: "/busca", label: "Explorar tudo", icon: Compass },
+  { href: "/perfil", label: "Sua conta", icon: UserRound }
+]
+
+export const BOTAO_DOACAO = "flex h-11 w-full items-center justify-center gap-2 rounded-full bg-yellow-400 text-sm font-semibold text-gray-900 transition-colors hover:bg-yellow-500"
+
+function categoryHref(id: string) {
+  const params = new URLSearchParams({ categoria_id: id })
+  return `/busca?${params.toString()}`
+}
+
+type AppSidebarProps = {
+  categorias: CategoriaFeed[]
+  className?: string
+  localizacao?: string
+  botaoDoacao?: ReactNode
+}
+
+export function AppSidebar({ categorias, className, localizacao, botaoDoacao }: AppSidebarProps) {
+  const pathname = usePathname()
+  const { setOpenMobile } = useSidebar()
+  const closeMobile = () => setOpenMobile(false)
+
+  return (
+    <Sidebar variant="sidebar" collapsible="offcanvas"
+      className={cn("**:data-[slot=sidebar-inner]:bg-white", className)}
+    >
+      <SidebarHeader className="shrink-0 gap-4 border-b border-slate-100 px-4 py-5">
+        {/* Navegação principal */}
+        <div className="space-y-1">
+          {nav.map(({ href, label, icon: Icon }) => {
+            const isActive = href === "/busca"
+              ? pathname === "/" || pathname.startsWith("/busca")
+              : pathname === href || pathname.startsWith(`${href}/`)
+            return (
+              <Link
+                key={href}
+                href={href}
+                onClick={closeMobile}
+                className={cn(
+                  "flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-sm font-medium transition-colors",
+                  isActive
+                    ? "bg-blue-50 font-semibold text-blue-700"
+                    : "text-slate-600 hover:bg-slate-50 hover:text-slate-900"
+                )}
+                aria-current={isActive ? "page" : undefined}
+              >
+                <Icon className="size-4 shrink-0" />
+                {label}
+              </Link>
+            )
+          })}
+        </div>
+
+        {/* Botão de doação */}
+        {botaoDoacao ?? <Link href="/doacoes/nova" onClick={closeMobile} className={BOTAO_DOACAO}>
+          <Plus aria-hidden="true" className="h-4 w-4" />
+          Faça uma doação
+        </Link>}
+      </SidebarHeader>
+
+      <SidebarContent className="gap-4 px-4 py-4">
+        {/* Localização */}
+        {localizacao && (
+          <SidebarGroup className="space-y-3 p-0">
+            <SidebarGroupLabel className="px-0 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+              Localização
+            </SidebarGroupLabel>
+            <SidebarGroupContent className="space-y-2">
+              <div className="flex items-center gap-2 rounded-xl border border-border px-3 py-2 text-sm">
+                <MapPin className="size-4 shrink-0 text-primary" />
+                <span className="min-w-0 truncate">{localizacao}</span>
+              </div>
+            </SidebarGroupContent>
+          </SidebarGroup>
+        )}
+
+        {/* Categorias */}
+        <SidebarGroup className="space-y-2 p-0">
+          <SidebarGroupLabel className="px-0 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+            Categorias
+          </SidebarGroupLabel>
+          <SidebarGroupContent>
+            <ul className="space-y-1">
+              {categorias.map((categoria) => {
+                return (
+                  <li key={categoria._id}>
+                    <Link
+                      href={categoryHref(categoria._id)}
+                      onClick={closeMobile}
+                      className="flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-sm text-slate-600 transition-colors hover:bg-blue-50 hover:text-blue-700"
+                    >
+                      <IconeCategoria icone={categoria.icone} />
+                      <span className="min-w-0 wrap-break-word leading-snug">{categoria.nome}</span>
+                    </Link>
+                  </li>
+                )
+              })}
+            </ul>
+          </SidebarGroupContent>
+        </SidebarGroup>
+      </SidebarContent>
+    </Sidebar>
+  )
+}
